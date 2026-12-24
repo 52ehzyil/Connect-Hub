@@ -1,0 +1,16 @@
+{
+  "name": "ConnectHub",
+  "identifier": "app.connect.hub",
+  "version": "0.3.10",
+  "copyright": "Connect Hub",
+  "main": "./cmd/connect-hub",
+  "out": "build",
+  "macos": {
+    "infoPlist": {
+      "NSAppTransportSecurity": {
+        "NSAllowsArbitraryLoads": true,
+        "NSAllowsArbitraryLoadsInWebContent": true
+      }
+    }
+  }
+}

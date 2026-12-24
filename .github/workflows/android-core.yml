@@ -1,0 +1,127 @@
+name: Android core and APK candidate
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "cmd/app-core/**"
+      - "android/**"
+      - "cmd/android-probe/**"
+      - "internal/**"
+      - "third_party/zju-connect"
+      - "scripts/buildtool/**"
+      - "scripts/android.*"
+      - "scripts/test_android.py"
+      - "packaging/build-inputs.json"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/android-core.yml"
+
+permissions:
+  contents: read
+
+# 同一分支连续推送时只保留最新一次：省队列，也避免两个 run 抢同一份 cache。
+concurrency:
+  group: android-core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOWORK: "off"
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - id: inputs
+        run: |
+          python - <<'PY'
+          import json, os
+          with open('packaging/build-inputs.json', encoding='utf-8') as f:
+              inputs = json.load(f)
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              print(f'go={inputs["go"]}', file=f)
+              for key in ('jdk', 'compile_sdk', 'build_tools'):
+                  print(f'{key}={inputs["android"][key]}', file=f)
+          PY
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.inputs.outputs.go }}
+          cache-dependency-path: |
+            go.sum
+            third_party/zju-connect/go.sum
+      - name: Test shared contracts and Android control boundaries
+        run: |
+          go run ./internal/workeripc/cmd/protogen -check -src third_party/zju-connect/internal/desktop/protocol.go -out ./internal/workeripc/protocol.go
+          go test -mod=readonly -race ./internal/appcore/... ./internal/coreipc/... ./internal/androidcore/... ./internal/vpn/... ./internal/store ./internal/dnsmapping ./internal/netpolicy ./internal/packetstack ./internal/components ./internal/workeripc ./internal/routing ./internal/proxy ./scripts/buildtool ./tests/e2e
+          go -C third_party/zju-connect test -mod=readonly ./underlay ./client/atrust/... ./internal/desktop
+      - name: Test Android packaging and safe device automation
+        run: python3 -m unittest discover -s scripts -p test_android.py -v
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: ${{ steps.inputs.outputs.jdk }}
+      # Maven Central 对共享 runner IP 限流（HTTP 429）会让冷启动构建直接失败；
+      # 缓存 Gradle 分发与依赖，配合 scripts/android.py 对 429/超时的重试。
+      # -race 要把共享核心整棵树重新编译一遍，构建缓存能省掉大部分。
+      - name: 缓存 Go 构建缓存
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/gocache
+          key: gocache-${{ runner.os }}-${{ steps.inputs.outputs.go }}-${{ hashFiles('go.sum', 'third_party/zju-connect/go.sum', 'third_party/zju-connect/third_party/utls/go.sum') }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ steps.inputs.outputs.go }}-
+
+      - name: 使用缓存的 Go 构建缓存
+        run: echo "GOCACHE=${{ runner.temp }}/gocache" >> "$GITHUB_ENV"
+
+      - name: 缓存 Gradle 分发与依赖
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/wrapper/dists
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties', 'packaging/build-inputs.json') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+      - name: 配置锁定的 Android SDK
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ ! -d "$sdk" ]]; then
+            printf 'runner 上没有 Android SDK: %s\n' "$sdk" >&2
+            exit 1
+          fi
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          platform="platforms/android-${{ steps.inputs.outputs.compile_sdk }}/android.jar"
+          signer="build-tools/${{ steps.inputs.outputs.build_tools }}/lib/apksigner.jar"
+          # 镜像通常已带锁定组件；缺了才联网装，避免依赖 actions 里会失败的 'tools' 包。
+          if [[ -f "$sdk/$platform" && -f "$sdk/$signer" ]]; then
+            printf '锁定的 SDK 组件已就位：%s\n' "$sdk"
+            exit 0
+          fi
+          manager=$(ls -d "$sdk"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+          if [[ -z "$manager" ]]; then
+            printf '缺少 sdkmanager：%s/cmdline-tools\n' "$sdk" >&2
+            exit 1
+          fi
+          yes | "$manager" --licenses > /dev/null 2>&1 || true
+          "$manager" --install "platforms;android-${{ steps.inputs.outputs.compile_sdk }}" "build-tools;${{ steps.inputs.outputs.build_tools }}"
+          [[ -f "$sdk/$platform" && -f "$sdk/$signer" ]]
+      - name: Package debug and unsigned release candidates
+        run: ./scripts/android.sh test --variant all
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-candidates-and-evidence
+          path: |
+            build/android/core/build-manifest.json
+            build/android/core/android-dependencies.json
+            build/android/core/apk*-receipt.json
+            android/app/build/outputs/apk/**/*.apk
+            android/app/build/reports/lint-results-*.html
+          if-no-files-found: error

@@ -1,0 +1,689 @@
+name: Build & Release
+
+# 改为仅手动触发或推送 v* 标签时执行打包，杜绝普通 push 频繁触发失败
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "是否同时发布为 GitHub Release"
+        required: false
+        type: boolean
+        default: false
+      custom_tag:
+        description: "发布 Release 时的版本号（若留空则自动生成时间戳版本，如 v0.1.0-20261121）"
+        required: false
+        type: string
+        default: ""
+      build_mode:
+        description: "手动派发时的桌面构建模式：prod 公开版（默认）或 licensed 授权模式（推 v* tag 时固定为 licensed）"
+        required: false
+        type: choice
+        options:
+          - prod
+          - licensed
+        default: prod
+      publish_r2:
+        description: "是否上传产物到自建 R2 渠道（仅 build_mode=licensed 授权模式可用，默认关闭）"
+        required: false
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+# 同一分支重推时取消旧 run，避免两个 run 抢同一份 cache 写权限；
+# 标签发布例外：取消一个已经开始的发布只会留下半个 Release。
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  GOFLAGS: -mod=readonly
+  GOWORK: "off"
+  GOTOOLCHAIN: local
+  GOPROXY: https://goproxy.cn,https://proxy.golang.org,direct
+  # 推 v* tag 固定打授权模式（licensed）并发布到 R2 签名清单；手动派发按 build_mode 选择（默认 prod 公开版）。
+  EASYCONNECT_BUILD_MODE: ${{ (startsWith(github.ref, 'refs/tags/v') && 'licensed') || inputs.build_mode || 'prod' }}
+
+jobs:
+  build-windows:
+    name: 构建 Windows 便携包 (amd64)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: 检出 Connect Hub (主仓库)
+        uses: actions/checkout@v4
+        with:
+          path: connect-hub
+          submodules: recursive
+          token: ${{ secrets.GH_PAT || github.token }}
+
+      - name: 读取固定构建输入
+        id: inputs
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os
+          with open('connect-hub/packaging/build-inputs.json', encoding='utf-8') as f:
+              inputs = json.load(f)
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              for key in ('go',):
+                  print(f'{key}={inputs[key]}', file=f)
+          PY
+
+      - name: 配置 Go 运行环境
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.inputs.outputs.go }}
+          cache: true
+          cache-dependency-path: |
+            connect-hub/go.sum
+            connect-hub/third_party/zju-connect/go.sum
+            connect-hub/third_party/zju-connect/third_party/utls/go.sum
+
+      # Windows runner 按 2 倍计费，Go 编译是这里最贵的一段。setup-go 只缓存
+      # 模块，不缓存编译产物，所以单独缓存 GOCACHE（key 含 go 版本与 go.sum，
+      # 换了依赖自然失效）。
+      - name: 缓存 Go 构建缓存
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/gocache
+          key: gocache-${{ runner.os }}-${{ steps.inputs.outputs.go }}-${{ hashFiles('connect-hub/go.sum', 'connect-hub/third_party/zju-connect/go.sum', 'connect-hub/third_party/zju-connect/third_party/utls/go.sum') }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ steps.inputs.outputs.go }}-
+
+      - name: 使用缓存的 Go 构建缓存
+        shell: bash
+        run: echo "GOCACHE=${{ runner.temp }}/gocache" >> "$GITHUB_ENV"
+
+      - name: 校验 worker IPC 协议与 worker 源码一致
+        shell: bash
+        run: |
+          cd connect-hub
+          go run ./internal/workeripc/cmd/protogen -check -src third_party/zju-connect/internal/desktop/protocol.go -out ./internal/workeripc/protocol.go
+
+      - name: 内核与产品契约测试
+        shell: bash
+        run: |
+          cd connect-hub
+          go test ./internal/vpn ./internal/workeripc ./internal/desktop ./internal/wincapture ./internal/cleanup/client ./internal/localapps/takeover ./scripts/buildtool ./tests/e2e
+          go -C third_party/zju-connect test ./...
+
+      - name: 校验代码格式（gofmt）
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd connect-hub
+          # third_party/ 是上游代码，按上游格式保留，不参与本仓库的格式约束。
+          # 用 git 的文件清单做过滤（git 输出的路径始终是正斜杠），而不是过滤
+          # gofmt -l 的输出——Windows 上 gofmt 会输出反斜杠路径，导致过滤失效。
+          files=()
+          while IFS= read -r f; do
+            if [[ $f == third_party/* ]]; then
+              continue
+            fi
+            files+=("$f")
+          done < <(git ls-files -- '*.go')
+          unformatted=""
+          if (( ${#files[@]} > 0 )); then
+            unformatted=$(gofmt -l "${files[@]}" || true)
+          fi
+          if [[ -n "$unformatted" ]]; then
+            printf 'These files need gofmt -w:\n%s\n' "$unformatted" >&2
+            exit 1
+          fi
+
+      - name: 执行 Windows 便携包打包构建
+        shell: bash
+        env:
+          ZJU_CONNECT_ROOT: ${{ github.workspace }}/connect-hub/third_party/zju-connect
+        run: |
+          cd connect-hub
+          bash ./scripts/package-windows.sh
+
+      - name: 校验 Windows 产物构建模式与许可一致
+        shell: bash
+        run: |
+          python -c "import json,sys; m=json.load(open('connect-hub/build/connect-hub-windows-amd64/build-manifest.json')); want='licensed' if sys.argv[1]=='licensed' else 'self-use'; assert m['development'] is False and m['license_mode']==want, (sys.argv[1], m)" "$EASYCONNECT_BUILD_MODE"
+
+      - name: 安装 NSIS 打包工具
+        run: |
+          choco install nsis -y --no-progress
+          echo "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
+
+      - name: 生成 Windows 安装包 (Setup.exe)
+        shell: bash
+        run: |
+          cd connect-hub
+          go run ./cmd/appicon -ico resources/icon.ico
+          export PATH="/c/Program Files (x86)/NSIS:$PATH"
+          makensis packaging/windows/installer.nsi
+
+      - name: 上传 Windows 产物 (便携包与安装程序)
+        uses: actions/upload-artifact@v4
+        with:
+          name: connect-hub-windows-amd64
+          path: |
+            connect-hub/build/connect-hub-windows-*.zip
+            connect-hub/build/connect-hub-setup-windows-*.exe
+          if-no-files-found: error
+
+  build-linux:
+    name: 构建 Linux 便携包 (amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出 Connect Hub (主仓库)
+        uses: actions/checkout@v4
+        with:
+          path: connect-hub
+          submodules: recursive
+          token: ${{ secrets.GH_PAT || github.token }}
+
+      - name: 读取固定构建输入
+        id: inputs
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os
+          with open('connect-hub/packaging/build-inputs.json', encoding='utf-8') as f:
+              inputs = json.load(f)
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              for key in ('go',):
+                  print(f'{key}={inputs[key]}', file=f)
+          PY
+
+      - name: 配置 Go 运行环境
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.inputs.outputs.go }}
+          cache: true
+          cache-dependency-path: |
+            connect-hub/go.sum
+            connect-hub/third_party/zju-connect/go.sum
+            connect-hub/third_party/zju-connect/third_party/utls/go.sum
+
+      # Linux 与 Android 共用同一份 key（都是 ubuntu-latest + 同一 go 版本 + 同一 go.sum），
+      # 先跑完的那个写入，另一个直接命中。
+      - name: 缓存 Go 构建缓存
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/gocache
+          key: gocache-${{ runner.os }}-${{ steps.inputs.outputs.go }}-${{ hashFiles('connect-hub/go.sum', 'connect-hub/third_party/zju-connect/go.sum', 'connect-hub/third_party/zju-connect/third_party/utls/go.sum') }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ steps.inputs.outputs.go }}-
+
+      - name: 使用缓存的 Go 构建缓存
+        shell: bash
+        run: echo "GOCACHE=${{ runner.temp }}/gocache" >> "$GITHUB_ENV"
+
+      - name: 校验 worker IPC 协议与 worker 源码一致
+        shell: bash
+        run: |
+          cd connect-hub
+          go run ./internal/workeripc/cmd/protogen -check -src third_party/zju-connect/internal/desktop/protocol.go -out ./internal/workeripc/protocol.go
+
+      - name: 内核与产品契约测试
+        shell: bash
+        run: |
+          cd connect-hub
+          go test ./internal/vpn ./internal/workeripc ./internal/desktop ./internal/cleanup/client ./internal/localapps/takeover ./scripts/buildtool ./tests/e2e
+          go -C third_party/zju-connect test ./...
+
+      - name: 交叉编译检查（Windows / macOS）
+        shell: bash
+        run: |
+          cd connect-hub
+          # 桌面主程序三平台一起编译，而 internal/capture 这类包只有 _linux 文件。
+          # 把 Linux-only 的符号引进跨平台文件，本机 go build 看不出来，换 GOOS 才行
+          # （0.3.7 之前就发生过一次：Windows 与 macOS 两个 job 一起挂在打包步）。
+          GOOS=windows GOARCH=amd64 go build ./internal/desktop ./cmd/connect-hub ./cmd/app-helper ./cmd/app-relay
+          GOOS=darwin GOARCH=arm64 go build ./internal/desktop ./cmd/connect-hub
+
+      - name: 校验代码格式（gofmt）
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd connect-hub
+          # third_party/ 是上游代码，按上游格式保留，不参与本仓库的格式约束。
+          # 用 git 的文件清单做过滤（git 输出的路径始终是正斜杠），而不是过滤
+          # gofmt -l 的输出——Windows 上 gofmt 会输出反斜杠路径，导致过滤失效。
+          files=()
+          while IFS= read -r f; do
+            if [[ $f == third_party/* ]]; then
+              continue
+            fi
+            files+=("$f")
+          done < <(git ls-files -- '*.go')
+          unformatted=""
+          if (( ${#files[@]} > 0 )); then
+            unformatted=$(gofmt -l "${files[@]}" || true)
+          fi
+          if [[ -n "$unformatted" ]]; then
+            printf 'These files need gofmt -w:\n%s\n' "$unformatted" >&2
+            exit 1
+          fi
+
+      - name: 执行 Linux 打包构建
+        env:
+          ZJU_CONNECT_ROOT: ${{ github.workspace }}/connect-hub/third_party/zju-connect
+        run: |
+          cd connect-hub
+          bash ./scripts/package-linux.sh
+
+      - name: 校验 Linux 产物构建模式与许可一致
+        run: |
+          python3 -c "import json,glob,sys; p=glob.glob('connect-hub/build/connect-hub-linux-*/build-manifest.json')[0]; m=json.load(open(p)); want='licensed' if sys.argv[1]=='licensed' else 'self-use'; assert m['development'] is False and m['license_mode']==want, (sys.argv[1], m)" "$EASYCONNECT_BUILD_MODE"
+
+      - name: 上传 Linux 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: connect-hub-linux-amd64
+          path: connect-hub/build/connect-hub-linux-*.tar.gz
+          if-no-files-found: error
+
+  build-android:
+    name: 构建 Android APK (arm64)
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: 检出 Connect Hub (主仓库)
+        uses: actions/checkout@v4
+        with:
+          path: connect-hub
+          submodules: recursive
+          token: ${{ secrets.GH_PAT || github.token }}
+          persist-credentials: false
+
+      - name: 读取固定构建输入
+        id: inputs
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os
+          with open('connect-hub/packaging/build-inputs.json', encoding='utf-8') as f:
+              inputs = json.load(f)
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              print(f'go={inputs["go"]}', file=f)
+              for key in ('jdk', 'compile_sdk', 'build_tools'):
+                  print(f'{key}={inputs["android"][key]}', file=f)
+          PY
+
+      - name: 配置 Go 运行环境
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.inputs.outputs.go }}
+          cache: true
+          cache-dependency-path: |
+            connect-hub/go.sum
+            connect-hub/third_party/zju-connect/go.sum
+            connect-hub/third_party/zju-connect/third_party/utls/go.sum
+
+      - name: 配置 JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: ${{ steps.inputs.outputs.jdk }}
+
+      # Maven Central 对共享 runner IP 限流（HTTP 429）会让冷启动构建直接失败，
+      # 缓存 Gradle 分发与依赖后才只下载增量部分；接上 scripts/android.py 的重试。
+      # gradle 里的 probeReceipt/releaseReceipt 会跑 buildtool 编译原生核心，
+      # 两遍都吃这份 Go 构建缓存。
+      - name: 缓存 Go 构建缓存
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/gocache
+          key: gocache-${{ runner.os }}-${{ steps.inputs.outputs.go }}-${{ hashFiles('connect-hub/go.sum', 'connect-hub/third_party/zju-connect/go.sum', 'connect-hub/third_party/zju-connect/third_party/utls/go.sum') }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ steps.inputs.outputs.go }}-
+
+      - name: 使用缓存的 Go 构建缓存
+        shell: bash
+        run: echo "GOCACHE=${{ runner.temp }}/gocache" >> "$GITHUB_ENV"
+
+      - name: 缓存 Gradle 分发与依赖
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            # 任务输出缓存：lint/compile 的复用全靠它，缺了 --build-cache 就是空转。
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/wrapper/dists
+            # Robolectric 运行时从 Maven 现拉 android-all jar，镜像抖动会让
+            # :app:testDebugUnitTest 直接失败（真实发生过），一并缓存。
+            ~/.m2/repository/org/robolectric
+          key: gradle-${{ runner.os }}-${{ hashFiles('connect-hub/android/**/*.gradle*', 'connect-hub/android/gradle/wrapper/gradle-wrapper.properties', 'connect-hub/packaging/build-inputs.json') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: 配置锁定的 Android SDK
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ ! -d "$sdk" ]]; then
+            printf 'runner 上没有 Android SDK: %s\n' "$sdk" >&2
+            exit 1
+          fi
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          platform="platforms/android-${{ steps.inputs.outputs.compile_sdk }}/android.jar"
+          signer="build-tools/${{ steps.inputs.outputs.build_tools }}/lib/apksigner.jar"
+          # 镜像通常已带锁定组件；缺了才联网装，避开已下架的 'tools' 包。
+          if [[ -f "$sdk/$platform" && -f "$sdk/$signer" ]]; then
+            printf '锁定的 SDK 组件已就位：%s\n' "$sdk"
+            exit 0
+          fi
+          manager=$(ls -d "$sdk"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+          if [[ -z "$manager" ]]; then
+            printf '缺少 sdkmanager：%s/cmdline-tools\n' "$sdk" >&2
+            exit 1
+          fi
+          yes | "$manager" --licenses > /dev/null 2>&1 || true
+          "$manager" --install "platforms;android-${{ steps.inputs.outputs.compile_sdk }}" "build-tools;${{ steps.inputs.outputs.build_tools }}"
+          [[ -f "$sdk/$platform" && -f "$sdk/$signer" ]]
+
+      - name: 构建并校验 Android APK
+        working-directory: connect-hub
+        env:
+          REQUIRE_ANDROID_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release) }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          CONNECT_HUB_ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          CONNECT_HUB_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          CONNECT_HUB_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          release_apk=app-release-unsigned.apk
+          release_suffix=release-unsigned
+          if [[ "$REQUIRE_ANDROID_SIGNING" == true || -n "$ANDROID_KEYSTORE_BASE64$CONNECT_HUB_ANDROID_STORE_PASSWORD$CONNECT_HUB_ANDROID_KEY_ALIAS$CONNECT_HUB_ANDROID_KEY_PASSWORD" ]]; then
+            if [[ -z "$ANDROID_KEYSTORE_BASE64" || -z "$CONNECT_HUB_ANDROID_STORE_PASSWORD" || -z "$CONNECT_HUB_ANDROID_KEY_ALIAS" || -z "$CONNECT_HUB_ANDROID_KEY_PASSWORD" ]]; then
+              echo '::error::Android 签名需要配置 ANDROID_KEYSTORE_BASE64、ANDROID_STORE_PASSWORD、ANDROID_KEY_ALIAS 和 ANDROID_KEY_PASSWORD。'
+              exit 1
+            fi
+            signing_dir=$(mktemp -d "$RUNNER_TEMP/android-signing.XXXXXX")
+            export CONNECT_HUB_ANDROID_KEYSTORE="$signing_dir/release.keystore"
+            trap 'rm -f -- "$CONNECT_HUB_ANDROID_KEYSTORE"; rmdir -- "$signing_dir"' EXIT
+            if ! (umask 077; printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$CONNECT_HUB_ANDROID_KEYSTORE"); then
+              echo '::error::ANDROID_KEYSTORE_BASE64 不是有效的 Base64。'
+              exit 1
+            fi
+            export ORG_GRADLE_PROJECT_requireReleaseSigning=true
+            release_apk=app-release.apk
+            release_suffix=release
+          else
+            unset CONNECT_HUB_ANDROID_STORE_PASSWORD CONNECT_HUB_ANDROID_KEY_ALIAS CONNECT_HUB_ANDROID_KEY_PASSWORD
+          fi
+          unset ANDROID_KEYSTORE_BASE64
+          ./scripts/android.sh test --variant all
+          unset CONNECT_HUB_ANDROID_STORE_PASSWORD CONNECT_HUB_ANDROID_KEY_ALIAS CONNECT_HUB_ANDROID_KEY_PASSWORD
+          # 全部摊平到同一目录：upload-artifact 按路径的公共前缀决定产物内部层级，
+          # 摊平后 release 端拿到的就是不带子目录的文件名。
+          assets=build/release-assets
+          mkdir -p "$assets"
+          install -m 0644 android/app/build/outputs/apk/debug/app-debug.apk "$assets/connect-hub-android-debug.apk"
+          install -m 0644 "android/app/build/outputs/apk/release/$release_apk" "$assets/connect-hub-android-$release_suffix.apk"
+          install -m 0644 build/android/core/build-manifest.json "$assets/android-native-receipt.json"
+          install -m 0644 build/android/core/apk-receipt.json "$assets/android-debug-receipt.json"
+          install -m 0644 build/android/core/apk-release-receipt.json "$assets/android-$release_suffix-receipt.json"
+          install -m 0644 build/android/core/android-dependencies.json "$assets/android-dependencies.json"
+          ls -l "$assets"
+
+      - name: 上传 Android 产物 (APK 与收据)
+        uses: actions/upload-artifact@v4
+        with:
+          name: connect-hub-android-arm64
+          path: connect-hub/build/release-assets/*
+          if-no-files-found: error
+
+  build-macos:
+    name: 构建 macOS 应用程序 (arm64 + amd64)
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - name: 检出 Connect Hub (主仓库)
+        uses: actions/checkout@v4
+        with:
+          path: connect-hub
+          submodules: recursive
+          token: ${{ secrets.GH_PAT || github.token }}
+
+      - name: 读取固定构建输入
+        id: inputs
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os
+          with open('connect-hub/packaging/build-inputs.json', encoding='utf-8') as f:
+              inputs = json.load(f)
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              for key in ('go',):
+                  print(f'{key}={inputs[key]}', file=f)
+          PY
+
+      - name: 配置 Go 运行环境
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.inputs.outputs.go }}
+          cache: true
+          cache-dependency-path: |
+            connect-hub/go.sum
+            connect-hub/third_party/zju-connect/go.sum
+            connect-hub/third_party/zju-connect/third_party/utls/go.sum
+
+      # macOS runner 按 10 倍计费，是整条流水线里最贵的一分钟。两个架构本来就是
+      # 同一台 Intel runner 交叉编译、彼此不共享任何东西，拆成两个 job 等于多付
+      # 一次 setup 与检出、多占一个排队槽。这里串行打包两个架构。
+      - name: 缓存 Go 构建缓存
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/gocache
+          key: gocache-${{ runner.os }}-${{ steps.inputs.outputs.go }}-${{ hashFiles('connect-hub/go.sum', 'connect-hub/third_party/zju-connect/go.sum', 'connect-hub/third_party/zju-connect/third_party/utls/go.sum') }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ steps.inputs.outputs.go }}-
+
+      - name: 使用缓存的 Go 构建缓存
+        shell: bash
+        run: echo "GOCACHE=${{ runner.temp }}/gocache" >> "$GITHUB_ENV"
+
+      - name: 校验 worker IPC 协议与 worker 源码一致
+        shell: bash
+        run: |
+          cd connect-hub
+          go run ./internal/workeripc/cmd/protogen -check -src third_party/zju-connect/internal/desktop/protocol.go -out ./internal/workeripc/protocol.go
+
+      - name: 执行 macOS 打包构建（两个架构）
+        env:
+          ZJU_CONNECT_ROOT: ${{ github.workspace }}/connect-hub/third_party/zju-connect
+        run: |
+          cd connect-hub
+          for arch in arm64 amd64; do
+            echo "::group::package-mac $arch"
+            GOARCH="$arch" bash ./scripts/package-mac.sh
+            python3 -c "import json,sys; m=json.load(open('build/connect-hub-macos-$arch/Connect Hub.app/Contents/MacOS/build-manifest.json')); want='licensed' if sys.argv[1]=='licensed' else 'self-use'; assert m['development'] is False and m['license_mode']==want, (sys.argv[1], m)" "$EASYCONNECT_BUILD_MODE"
+            echo "::endgroup::"
+          done
+
+      - name: 校验 macOS 产物架构
+        run: |
+          set -euo pipefail
+          for pair in arm64:arm64 amd64:x86_64; do
+            target="${pair%%:*}"; macho="${pair##*:}"
+            bundle="connect-hub/build/connect-hub-macos-$target/Connect Hub.app/Contents/MacOS"
+            for component in connect-hub core/connect-hub-worker core/connect-hub-relay; do
+              lipo "$bundle/$component" -verify_arch "$macho"
+            done
+            echo "verified $target ($macho)"
+          done
+
+      - name: 上传 macOS 产物 (DMG 与便携包)
+        uses: actions/upload-artifact@v4
+        with:
+          name: connect-hub-macos
+          path: |
+            connect-hub/build/connect-hub-macos-*.dmg
+            connect-hub/build/connect-hub-macos-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: 发布渠道产物（R2 清单或 GitHub Release）
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.create_release || inputs.publish_r2))
+    needs: [build-windows, build-linux, build-macos, build-android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # 正文优先用仓库里的 docs/releases/<tag>.md：发布者的 PAT 通常没有 Release
+      # 写权限，而 CI 的 GITHUB_TOKEN 有；把文案放进仓库还能走评审。
+      - name: 检出版本说明
+        uses: actions/checkout@v4
+        with:
+          path: notes
+          sparse-checkout: |
+            docs/releases
+            internal/desktop/app.go
+            scripts/publish-releases.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: 确定 Release 标签版本
+        id: release_tag
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
+          elif [[ -n "${{ inputs.custom_tag }}" ]]; then
+            echo "tag=${{ inputs.custom_tag }}" >> $GITHUB_OUTPUT
+          else
+            echo "tag=v0.1.0-$(date +'%Y%m%d%H%M')" >> $GITHUB_OUTPUT
+          fi
+
+      - name: 选择版本说明
+        id: notes
+        run: |
+          set -euo pipefail
+          tag="${{ steps.release_tag.outputs.tag }}"
+          file="notes/docs/releases/$tag.md"
+          if [[ -f "$file" ]]; then
+            printf 'body=%s\n' "$file" >> "$GITHUB_OUTPUT"
+            printf '使用仓库里的版本说明：%s\n' "$file"
+          else
+            printf '没有 docs/releases/%s.md，退回自动生成的变更清单\n' "$tag"
+          fi
+
+      - name: 下载全部构建产物
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 列出已准备产物
+        run: ls -lh dist/
+
+      # R2 登记的版本来自标签，安装包里嵌的版本来自 app.go。两者不一致时，
+      # 用户装完新包还是会看到「有新版本」，同一个版本反复提示升级。
+      # 所有会登记到 R2 的入口都硬拦：手动派发也一样，否则这条校验只是摆设。
+      - name: 校验标签与安装包内部版本一致
+        if: startsWith(steps.release_tag.outputs.tag, 'v')
+        env:
+          TAG: ${{ steps.release_tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          expected="${TAG#v}"
+          code_version=$(sed -n 's/^const version = "\(.*\)"$/\1/p' notes/internal/desktop/app.go)
+          code_build=$(sed -n 's/^const appBuild = "\(.*\)"$/\1/p' notes/internal/desktop/app.go)
+          if [[ -z "$code_version" || -z "$code_build" ]]; then
+            printf '无法从 internal/desktop/app.go 读出 version/appBuild\n' >&2
+            exit 1
+          fi
+          if [[ "$code_version" != "$expected" ]]; then
+            printf '标签是 %s，但 internal/desktop/app.go 的 version 是 %s\n' "$expected" "$code_version" >&2
+            printf '发布前先改 app.go 的 version/appBuild，或把 custom_tag 填成 v%s\n' "$code_version" >&2
+            exit 1
+          fi
+          if [[ "$code_build" != "$code_version" ]]; then
+            printf 'appBuild（%s）与 version（%s）不一致\n' "$code_build" "$code_version" >&2
+            exit 1
+          fi
+          printf '版本一致：%s\n' "$expected"
+
+      # R2 签名清单只服务于授权渠道：公开版（prod）严禁上传到 R2，避免授权客户端拉到无许可安装包。
+      - name: 校验 R2 上传仅限授权模式
+        if: inputs.publish_r2 == true && env.EASYCONNECT_BUILD_MODE != 'licensed'
+        shell: bash
+        run: |
+          echo "::error::publish_r2=true 仅允许在 build_mode=licensed 授权模式下使用；公开版（prod）只发布到 GitHub Release。"
+          exit 1
+
+      # 推 v* tag（授权模式）默认发布到 cf-auth + R2 stable 清单，不发 GitHub Release；
+      # 手动派发授权模式需显式勾选 publish_r2=true 才上传 R2。缺凭据时 tag 发布硬失败不静默跳过。
+      - name: 发布到 R2 并登记版本
+        if: env.EASYCONNECT_BUILD_MODE == 'licensed' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish_r2 == true) && startsWith(steps.release_tag.outputs.tag, 'v')
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          RELEASE_ENDPOINT: https://cf-auth.ehzyil.cc.cd/api/public/desktop-updates/publish
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TAG: ${{ steps.release_tag.outputs.tag }}
+          NOTES_FILE: ${{ steps.notes.outputs.body }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${RELEASE_TOKEN:-}" || -z "${CLOUDFLARE_API_TOKEN:-}" || -z "${R2_BUCKET:-}" ]]; then
+            if [[ "${{ github.event_name }}" == push ]]; then
+              echo "::error::v* 标签授权发行必须配置 R2_BUCKET、RELEASE_TOKEN 与 CF_API_TOKEN，不能静默跳过。" >&2
+              exit 1
+            fi
+            printf '未配置 R2 发布凭据，跳过\n'
+            exit 0
+          fi
+          bash notes/scripts/publish-releases.sh dist "${TAG#v}" "${NOTES_FILE:-}"
+
+      # 只有手动派发显式设置 create_release=true 时才创建/更新 GitHub Release；推 v* tag 不占用 releases/latest。
+      - name: 清理旧资产（只保留发布需要的文件）
+        if: github.event_name == 'workflow_dispatch' && inputs.create_release && startsWith(steps.release_tag.outputs.tag, 'v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.release_tag.outputs.tag }}"
+          if ! gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            printf 'Release %s 尚不存在，跳过清理\n' "$tag"
+            exit 0
+          fi
+          # 发布集合：各平台安装包/便携包 + Android APK + Android 的三份收据与
+          # 依赖清单（AGENTS.md §9 列明的资产）。其余中间产物一并清掉。
+          keep='^(connect-hub[^/]*\.(zip|tar\.gz|exe|dmg)|connect-hub-android-(debug|release)\.apk|android-(native|debug|release)-receipt\.json|android-dependencies\.json)$'
+          gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' |
+          while IFS= read -r name; do
+            [[ -z "$name" ]] && continue
+            if [[ ! "$name" =~ $keep ]]; then
+              printf '删除过期资产：%s\n' "$name"
+              gh release delete-asset "$tag" "$name" -R "$GITHUB_REPOSITORY" --yes
+            fi
+          done
+
+      - name: 创建并发布 Release
+        if: github.event_name == 'workflow_dispatch' && inputs.create_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_tag.outputs.tag }}
+          # 新标签要落在实际构建的提交上，否则 Release 会指向默认分支的旧提交。
+          target_commitish: ${{ github.sha }}
+          name: "Connect Hub ${{ steps.release_tag.outputs.tag }}"
+          files: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/*.exe
+            dist/*.dmg
+            dist/connect-hub-android-debug.apk
+            dist/connect-hub-android-release.apk
+            dist/android-*-receipt.json
+            dist/android-dependencies.json
+          # 有仓库版本说明就用它（body_path 为空时 action 会忽略），否则退回
+          # GitHub 自动生成的变更清单。
+          body_path: ${{ steps.notes.outputs.body }}
+          generate_release_notes: ${{ steps.notes.outputs.body == '' }}
+          draft: false
+          prerelease: false
