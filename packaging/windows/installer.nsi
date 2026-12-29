@@ -1,4 +1,4 @@
-; --------------------------------------------------
+﻿; --------------------------------------------------
 ; Connect Hub Windows 安装向导脚本 (NSIS)
 ; --------------------------------------------------
 
@@ -11,7 +11,7 @@ SetCompressor /SOLID lzma
 ; 常量定义
 !define PRODUCT_NAME "Connect Hub"
 !define PRODUCT_PUBLISHER "Connect Hub Contributors"
-!define PRODUCT_WEB_SITE "https://github.com/52ehzyil/Connect-Hub"
+!define PRODUCT_WEB_SITE "https://github.com/ehZyiL/aTrustHub"
 !define MAIN_EXE "connect-hub.exe"
 !define UNINST_EXE "Uninstall.exe"
 !define UNINST_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ConnectHub"
