@@ -316,9 +316,7 @@ func buildBinaries(o options, goTool string, m *manifest) error {
 		{o.root, "./cmd/connect-hub", "connect-hub"},
 		{o.worker, "./cmd/connect-hub-worker", "core/connect-hub-worker"},
 	}
-	if o.targetOS != "darwin" {
-		targets = append(targets, struct{ dir, pkg, name string }{o.root, "./cmd/app-helper", "core/connect-hub-capture"})
-	}
+	targets = append(targets, struct{ dir, pkg, name string }{o.root, "./cmd/app-helper", "core/connect-hub-capture"})
 	targets = append(targets, struct{ dir, pkg, name string }{o.root, "./cmd/app-relay", "core/connect-hub-relay"})
 	if o.targetOS == "windows" {
 		targets = append(targets, struct{ dir, pkg, name string }{o.root, "./cmd/app-cleanup", "core/connect-hub-cleanup"})

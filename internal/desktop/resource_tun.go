@@ -174,7 +174,7 @@ func (a *app) resourceCaptureConfigs() ([]localapps.CaptureConfig, error) {
 
 type resourceTUNStatus = takeover.Status
 
-func supportsResourceTUN() bool { return runtime.GOOS == "windows" || runtime.GOOS == "linux" }
+func supportsResourceTUN() bool { return runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "darwin" }
 
 func (a *app) stopAppCaptureByUser() {
 	a.clearAutoRestoreAppCapture()
