@@ -42,11 +42,12 @@ Connect Hub.app/
     │   ├── connect-hub              # 主程序
     │   └── core/
     │       ├── connect-hub-worker   # EasyConnect 引擎（Worker IPC v8）
+    │       ├── connect-hub-capture   # 应用接管 utun / 路由助手（协议 1）
     │       └── connect-hub-relay    # 局域网分享 / DNS-SD 边车（relay-process-v3）
     └── Resources/                   # 图标、LICENSES 与 README.md
 ```
 
-macOS 包不包含 `connect-hub-capture`（没有「应用接管」），默认也不包含旧全局 TUN 所需的 `zju-connect-multitun`。
+macOS 包含 `core/connect-hub-capture`（用于「应用接管」的 `utun` 与路由助手）；默认不包含旧全局 TUN 所需的 `zju-connect-multitun`。
 
 ### 自用正式包与授权包
 
@@ -54,12 +55,13 @@ macOS 包不包含 `connect-hub-capture`（没有「应用接管」），默认�
 
 ## 3. 接管模式
 
-macOS 提供「不使用」「系统代理」两档，特定条件下会显示历史保留的「全局 TUN」；**没有「应用接管」**（不支持按进程接管或 cgroup 分流）。
+macOS 提供「不使用」「系统代理」「应用接管」三档，特定条件下额外显示历史保留的「全局 TUN」：
 
 | 模式 | 工作机制 | 适用场景 |
 |---|---|---|
 | **不使用** | 纯本地 SOCKS5/HTTP 端口：每个接入点独立端口 + 统一入口（默认 `127.0.0.1:1080`） | 手动给终端工具、数据库客户端、浏览器扩展配置 `127.0.0.1:端口` |
 | **系统代理** | 托管 macOS HTTP/HTTPS/SOCKS 代理；退出或统一入口异常时尝试恢复 | 日常网页浏览与遵循系统代理的软件；**每次切换需要管理员授权，故不提供启动自动恢复** |
+| **应用接管** | 特权助手创建原生 `utun` 网卡并注入网关下发的内网 IPv4 网段路由（EasyConnect / aTrust 通用，不改 `0.0.0.0/0` 默认网关、不碰系统代理） | **数据库、Redis、IDE 插件等不遵循系统代理的软件**：开启后所有程序直接连接内网 IP 即可。当前版本覆盖 IPv4 TCP 与 IP 网段（域名映射与 UDP 暂不在此档提供）；按单个软件隔离进程不支持 |
 | **全局 TUN**（历史保留） | 由 `zju-connect-multitun` 创建 `utun` 并配置路由与 DNS，仅支持 aTrust 会话 | 仅有 aTrust 接入点且另行部署了该助手时使用 |
 
 - 默认发行包不含 `zju-connect-multitun`；若选择了「全局 TUN」，需要在线 aTrust 会话，并在仓库内用 `make helpers-all` 编译后将对应架构助手放到应用的 `Contents/Resources/`（或打包资源目录）。
@@ -67,7 +69,9 @@ macOS 提供「不使用」「系统代理」两档，特定条件下会显示�
 
 ### sudoers 免密规则
 
-首次启动全局 TUN 时输入管理员密码会写入：
+「应用接管」首次开启时会弹一次 macOS 管理员授权框，写入 `/etc/sudoers.d/connect-hub-mactun`（仅允许本应用的 `core/connect-hub-capture` 免密执行），之后开关接管不再需要输密码；关闭或退出应用时助手会自动清理路由并关闭 `utun`。移动或更换安装位置后路径变化，首次开启会再弹一次授权框更新规则；卸载时可执行 `sudo rm -f /etc/sudoers.d/connect-hub-mactun` 清理。
+
+全局 TUN（旧）首次启动时会写入：
 
 ```text
 /etc/sudoers.d/atrust-hub      # <你的用户名> ALL=(root) NOPASSWD: <助手的绝对路径>

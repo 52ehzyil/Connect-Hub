@@ -76,7 +76,7 @@ docs/
 | 每接入点 SOCKS5/HTTP 端口与统一入口 | ✅ | ✅ | ✅ |
 | 系统代理托管 | ✅ | ❌ 不提供 | ✅（每次切换需管理员授权） |
 | 启动后自动恢复系统代理 | ✅ | ❌ | ❌（需管理员授权，刻意关闭） |
-| 应用接管（资源 TUN） | ✅（Wintun + 路由 + NRPT；进程 Job Object） | ✅（原生 TUN + 策略路由 + cgroup v2 + resolved） | ❌（`supportsResourceTUN=false`） |
+| 应用接管（资源 TUN） | ✅（Wintun + 路由 + NRPT；进程 Job Object） | ✅（原生 TUN + 策略路由 + cgroup v2 + resolved） | ✅（原生 `utun` + IPv4 网段路由，支持 IPv4 TCP） |
 | 启动后自动恢复应用接管 | ❌（助手每次启动需 UAC） | ✅（systemd socket 按需拉起助手） | ❌ |
 | 历史全局 TUN（仅 aTrust） | ✅（需 `zju-connect-multitun` 助手，计划任务提权） | ❌ 不提供该档位 | ✅（需另备助手；默认包不含） |
 | 局域网分享（主机 / 接收端） | ✅（需 UAC 加防火墙规则；`Private` 网络类别生效） | ✅（程序不改防火墙，需自行放行端口） | ✅ / ✅（程序不改防火墙） |
