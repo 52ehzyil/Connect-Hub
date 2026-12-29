@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // proxyWatchdogFlag starts the child that restores the system-proxy journal when
@@ -39,13 +40,70 @@ func systemProxyJournalPath(dir string) string {
 	return filepath.Join(dir, "system-proxy-recovery.json")
 }
 
-// proxyAddressFromServer accepts the two shapes WinINET stores a manual proxy
-// in ("socks=host:port" and "host:port") and returns host:port.
+// systemProxyServerString 生成 WinINET 按协议列表格式。本机 1080 监听同时支持
+// HTTP CONNECT 与 SOCKS5，只写 socks= 会让只读 http=/https= 的客户端绕过系统代理。
+func systemProxyServerString(hostPort string) string {
+	return "http=" + hostPort + ";https=" + hostPort + ";socks=" + hostPort
+}
+
+// proxyAddressFromServer 解析 WinINET ProxyServer 支持的形态并返回 host:port：
+// 新版 "http=...;https=...;socks=..."、旧版 "socks=..." 以及裸 "host:port"。
 func proxyAddressFromServer(server string) string {
-	if len(server) > len("socks=") && server[:len("socks=")] == "socks=" {
-		return server[len("socks="):]
+	trimmed := strings.TrimSpace(server)
+	if trimmed == "" {
+		return ""
 	}
-	return server
+	if strings.Contains(trimmed, "=") {
+		fallback := ""
+		for _, part := range strings.Split(trimmed, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+			if !ok {
+				continue
+			}
+			v = strings.TrimSpace(v)
+			for _, prefix := range []string{"socks5://", "socks://", "http://", "https://"} {
+				v = strings.TrimPrefix(strings.ToLower(v), prefix)
+			}
+			if v == "" {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "http", "socks":
+				return v
+			case "https":
+				if fallback == "" {
+					fallback = v
+				}
+			}
+		}
+		return fallback
+	}
+	return trimmed
+}
+
+// isOwnedProxyServer 判断 ProxyServer 是否指向本应用监听（兼容新旧写入格式）。
+func isOwnedProxyServer(server, hostPort string) bool {
+	switch strings.TrimSpace(server) {
+	case hostPort, "socks=" + hostPort, systemProxyServerString(hostPort):
+		return true
+	}
+	// 允许 http/https/socks 顺序被系统规范化后仍识别为自家入口（全指向同一 host:port）。
+	trimmed := strings.TrimSpace(server)
+	if strings.Contains(trimmed, ";") {
+		parts := strings.Split(trimmed, ";")
+		seenHTTP := false
+		for _, part := range parts {
+			k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+			if !ok || strings.TrimSpace(v) != hostPort {
+				return false
+			}
+			if strings.ToLower(strings.TrimSpace(k)) == "http" {
+				seenHTTP = true
+			}
+		}
+		return seenHTTP
+	}
+	return false
 }
 
 func writeSystemProxyRecord(path string, record systemProxyRecord) error {
@@ -87,7 +145,7 @@ func writeSystemProxyRecord(path string, record systemProxyRecord) error {
 // replaced. It refuses to overwrite an unresolved record: restoring that first
 // is the only way to keep the user's original value.
 func applySystemProxyJournaled(path, hostPort string, ops captureProxyOps, fallback func(string, bool) error) error {
-	server := "socks=" + hostPort
+	server := systemProxyServerString(hostPort)
 	if _, err := os.Stat(path); err == nil {
 		if err := restoreSystemProxyJournaled(path, ops); err != nil {
 			switch {

@@ -42,7 +42,7 @@ type captureProxyOps struct {
 // PAC 另算：它意味着别人的分流在生效，自动接管时不去抢——那条判断在
 // proxyForeignReason 里，不影响“这份手动代理是不是我们写的”。
 func ownsProxy(snapshot captureProxySnapshot, address string) bool {
-	return snapshot.Enabled != 0 && (snapshot.Server == "socks="+address || snapshot.Server == address)
+	return snapshot.Enabled != 0 && isOwnedProxyServer(snapshot.Server, address)
 }
 
 // proxyForeignReason 说明“自动接管为什么不能动这份设置”，空字符串表示能动。

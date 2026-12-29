@@ -65,9 +65,9 @@ func applySystemProxyDirect(hostPort string, on bool) error {
 		return fmt.Errorf("代理地址无效：%s", hostPort)
 	}
 	if on {
-		// WinINET takes a SOCKS entry as "socks=host:port".
+		// 本机混合端口同时支持 HTTP 与 SOCKS5：按协议写全避免只读 http= 的程序绕过代理。
 		if out, err := newCmd("reg", "add", proxyKey, "/v", "ProxyServer",
-			"/t", "REG_SZ", "/d", "socks="+hostPort, "/f").CombinedOutput(); err != nil {
+			"/t", "REG_SZ", "/d", systemProxyServerString(hostPort), "/f").CombinedOutput(); err != nil {
 			return fmt.Errorf("写代理地址失败：%v：%s", err, strings.TrimSpace(string(out)))
 		}
 		if out, err := newCmd("reg", "add", proxyKey, "/v", "ProxyOverride",

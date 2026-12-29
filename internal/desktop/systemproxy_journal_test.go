@@ -37,7 +37,7 @@ func TestSystemProxyJournalRestoresUserValue(t *testing.T) {
 	if err := applySystemProxyJournaled(path, "127.0.0.1:1080", ops, nil); err != nil {
 		t.Fatal(err)
 	}
-	if f.server != "socks=127.0.0.1:1080" || f.override != "<local>" || f.enabled != 1 {
+	if f.server != systemProxyServerString("127.0.0.1:1080") || f.override != "<local>" || f.enabled != 1 {
 		t.Fatalf("installed state = %q %q %d", f.server, f.override, f.enabled)
 	}
 
@@ -126,7 +126,7 @@ func TestCorruptRecordDoesNotBlockAnExplicitTakeover(t *testing.T) {
 	if err := applySystemProxyJournaled(path, "127.0.0.1:1080", f.ops(), nil); err != nil {
 		t.Fatalf("a corrupt record blocked the takeover: %v", err)
 	}
-	if f.server != "socks=127.0.0.1:1080" {
+	if f.server != systemProxyServerString("127.0.0.1:1080") {
 		t.Fatalf("registry = %q", f.server)
 	}
 	if _, statErr := os.Stat(path + ".broken"); statErr != nil {
@@ -203,7 +203,7 @@ func TestTakeoverAfterThirdPartyChange(t *testing.T) {
 	if err := applySystemProxyJournaled(path, "127.0.0.1:1080", ops, nil); err != nil {
 		t.Fatalf("takeover was blocked by the stale record: %v", err)
 	}
-	if f.server != "socks=127.0.0.1:1080" || f.enabled != 1 {
+	if f.server != systemProxyServerString("127.0.0.1:1080") || f.enabled != 1 {
 		t.Fatalf("registry = %q enabled=%d", f.server, f.enabled)
 	}
 	// The third party's value is the new baseline: turning the proxy off must put

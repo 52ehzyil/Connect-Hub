@@ -133,7 +133,7 @@ func recoverResourceProxy(dir string) error {
 	if address == "" {
 		return errors.New("恢复记录缺少原代理入口地址")
 	}
-	if record.Before.Server != "socks="+address && record.Before.Server != address {
+	if !ownsProxy(record.Before, address) {
 		return errors.New("旧代理入口已改变，保留关闭状态，请在界面选择代理模式")
 	}
 	conn, err := net.DialTimeout("tcp", address, time.Second)

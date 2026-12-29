@@ -36,7 +36,7 @@
 
 ### 2.2 系统代理
 
-- Windows：写 `HKCU\...\Internet Settings`，`ProxyServer = socks=127.0.0.1:<port>`、`ProxyOverride = <local>`、`ProxyEnable = 1`，再用 `InternetSetOption` 通知（通过 PowerShell 调 wininet）。
+- Windows：写 `HKCU\...\Internet Settings`，`ProxyServer = http=127.0.0.1:<port>;https=127.0.0.1:<port>;socks=127.0.0.1:<port>`、`ProxyOverride = <local>`、`ProxyEnable = 1`（本机端口同时支持 HTTP CONNECT 与 SOCKS5，写全三协议避免只读 `http=` 的客户端绕过代理；所有权识别兼容旧版仅 `socks=` 的记录），再用 `InternetSetOption` 通知（通过 PowerShell 调 wininet）。
   - **事务日志**：写入前先把 `Before`（用户原值）与 `Installed` 存进 `<数据目录>/system-proxy-recovery.json`（0600），关闭/退出/崩溃后按三态恢复（见 [recovery.md](recovery.md) §6）。
   - **watchdog**：写入成功后拉一个轻量子进程（`--proxy-watchdog <pid> <dir>`），用进程句柄等 GUI，被 kill 也能恢复——仅 Windows，不需提权。
 - macOS：`networksetup` 设置 SOCKS/HTTP/HTTPS 代理（**无 journal**：逐服务读回与恢复尚未在实机验证）。
