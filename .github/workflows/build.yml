@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       create_release:
-        description: "是否同时发布为 GitHub Release"
+        description: "手动派发时是否发布为 GitHub Release（推 v* tag 默认发布）"
         required: false
         type: boolean
         default: false
@@ -15,13 +15,18 @@ on:
         type: string
         default: ""
       build_mode:
-        description: "手动派发时的桌面构建模式：prod 公开版（默认）或 licensed 授权模式（推 v* tag 时固定为 licensed）"
+        description: "桌面端构建模式：prod 公开版（默认）或 licensed 授权模式（推 v* tag 固定为 prod 公开版）"
         required: false
         type: choice
         options:
           - prod
           - licensed
         default: prod
+      require_android_signing:
+        description: "强制要求 Android 正式签名（需已配置四项签名 Secrets；默认有 Secrets 自动签名、无则发布 debug APK）"
+        required: false
+        type: boolean
+        default: false
       publish_r2:
         description: "是否上传产物到自建 R2 渠道（仅 build_mode=licensed 授权模式可用，默认关闭）"
         required: false
@@ -45,8 +50,8 @@ env:
   GOWORK: "off"
   GOTOOLCHAIN: local
   GOPROXY: https://goproxy.cn,https://proxy.golang.org,direct
-  # 推 v* tag 固定打授权模式（licensed）并发布到 R2 签名清单；手动派发按 build_mode 选择（默认 prod 公开版）。
-  EASYCONNECT_BUILD_MODE: ${{ (startsWith(github.ref, 'refs/tags/v') && 'licensed') || inputs.build_mode || 'prod' }}
+  # 推 v* tag 固定打 prod 公开版并发布到 GitHub Releases；手动派发按 build_mode 选择（默认 prod 公开版）。
+  EASYCONNECT_BUILD_MODE: ${{ inputs.build_mode || 'prod' }}
 
 jobs:
   build-windows:
@@ -390,7 +395,7 @@ jobs:
       - name: 构建并校验 Android APK
         working-directory: connect-hub
         env:
-          REQUIRE_ANDROID_SIGNING: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release) }}
+          REQUIRE_ANDROID_SIGNING: ${{ github.event_name == 'workflow_dispatch' && inputs.require_android_signing }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           CONNECT_HUB_ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
           CONNECT_HUB_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -529,7 +534,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: 发布渠道产物（R2 清单或 GitHub Release）
+    name: 发布 Release 产物
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.create_release || inputs.publish_r2))
     needs: [build-windows, build-linux, build-macos, build-android]
     runs-on: ubuntu-latest
@@ -642,7 +647,7 @@ jobs:
 
       # 只有手动派发显式设置 create_release=true 时才创建/更新 GitHub Release；推 v* tag 不占用 releases/latest。
       - name: 清理旧资产（只保留发布需要的文件）
-        if: github.event_name == 'workflow_dispatch' && inputs.create_release && startsWith(steps.release_tag.outputs.tag, 'v')
+        if: (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release)) && startsWith(steps.release_tag.outputs.tag, 'v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -665,9 +670,11 @@ jobs:
           done
 
       - name: 创建并发布 Release
-        if: github.event_name == 'workflow_dispatch' && inputs.create_release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release)
         uses: softprops/action-gh-release@v2
         with:
+          # 未配置 Android 签名 Secrets 时 release APK 不签名不上传，只发布可直接安装的 debug APK。
+          fail_on_unmatched_files: false
           tag_name: ${{ steps.release_tag.outputs.tag }}
           # 新标签要落在实际构建的提交上，否则 Release 会指向默认分支的旧提交。
           target_commitish: ${{ github.sha }}

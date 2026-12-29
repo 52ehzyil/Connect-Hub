@@ -111,7 +111,7 @@ EASYCONNECT_BUILD_MODE=licensed bash scripts/package-linux.sh
 EASYCONNECT_DESKTOP_LICENSE_CONFIG=/path/to/license.json bash scripts/package-linux.sh
 ```
 
-仓库内的 [`packaging/desktop-license/hub-license.json`](packaging/desktop-license/hub-license.json) 仅作为 `licensed` 模式的默认授权配置保留，字段说明见 [`packaging/desktop-license/README.md`](packaging/desktop-license/README.md)。GitHub Actions（`build.yml`）手动触发时默认 `build_mode=prod`（公开版，`create_release=true` 时发布 GitHub Release，可额外选 `licensed` 授权模式）；**推送 `v*` tag 固定触发 `licensed` 授权模式**，把安装包上传到 cf-auth + R2 stable 签名更新清单而不创建 GitHub Release（避免占用 `releases/latest` 影响公开版更新）。`publish_r2` 只允许在授权模式下勾选，公开版勾选会直接报错。
+仓库内的 [`packaging/desktop-license/hub-license.json`](packaging/desktop-license/hub-license.json) 仅作为 `licensed` 模式的默认授权配置保留，字段说明见 [`packaging/desktop-license/README.md`](packaging/desktop-license/README.md)。GitHub Actions（`build.yml`）推送 `v*` tag 固定打 `prod` 公开版并发布到 GitHub Releases；手动触发默认 `build_mode=prod`（公开版，`create_release=true` 时发布 GitHub Release），如需授权模式可手动选 `licensed` 并勾选 `publish_r2=true` 上传到自建 R2 清单（`publish_r2` 在 `prod` 下勾选会直接报错）。
 
 ### Android 构建
 

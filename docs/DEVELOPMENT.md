@@ -577,7 +577,7 @@ gh workflow run build.yml --ref main \
   -f build_mode=licensed -f create_release=true -f custom_tag=v0.3.10 -f publish_r2=false
 ```
 
-- **推 `v*` tag 触发时固定为 `licensed` 授权模式**（`build_mode` 输入被忽略），自动把产物上传到 cf-auth + R2 `stable` 签名更新清单（缺 `R2_BUCKET` / `RELEASE_TOKEN` / `CF_API_TOKEN` 凭据时硬失败不静默跳过），且**不创建 GitHub Release**。发公开版 GitHub Release 请走上面的 `workflow_dispatch`（`build_mode=prod` + `create_release=true`）；推 tag 的授权包版本号仍须是 `vX.Y.Z` 并与 `app.go` 的 `version`/`appBuild` 完全一致（预发布版本号如 `0.3.11-beta.1` 进 `beta` 渠道）。
+- **推 `v*` tag 触发时固定为 `prod` 公开版**（`build_mode` 输入被忽略），自动把公开安装包发布到 GitHub Releases（不自动上传 R2）。推 tag 的版本号仍须是 `vX.Y.Z` 并与 `app.go` 的 `version`/`appBuild` 完全一致（带 `-beta` 等后缀的预发布版本会标记或进入对应更新渠道，按发布说明约定处理）。若需要上传 R2 授权渠道，使用手动派发 `build_mode=licensed` + `publish_r2=true`。
 
 - `custom_tag` 会一路流到 Release 的 `tag_name` 与 R2 登记；`target_commitish: ${{ github.sha }}`
   保证标签落在**这次真正构建的提交**上，不会指到默认分支。
