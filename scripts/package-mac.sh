@@ -62,7 +62,8 @@ if [[ "$build_mode" == licensed ]]; then
 else
   EASYCONNECT_DESKTOP_LICENSE_CONFIG= bash "$app_root/scripts/build.sh" "${build_args[@]}"
 fi
-if [[ "$target_arch" == "$($go_tool env GOHOSTARCH)" ]]; then
+# 只有 macOS 宿主且目标架构与宿主机一致时才直接运行二进制自检；跨系统交叉编译产出的是 Mach-O，不能在宿主直接执行。
+if [[ "$($go_tool env GOHOSTOS)" == darwin && "$target_arch" == "$($go_tool env GOHOSTARCH)" ]]; then
   relay_protocol=$("$macos_bin/core/connect-hub-relay" --protocol-version)
   if [[ "$relay_protocol" != relay-process-v3 ]]; then
     printf 'Relay component protocol mismatch: expected relay-process-v3, got %s\n' "$relay_protocol" >&2
