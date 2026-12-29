@@ -176,9 +176,49 @@ fi
 mv -- "$bundle" "$final_bundle"
 trap - EXIT
 
-# 生成 .tar.gz 便携分发包
+# 生成 .tar.gz 便携分发包。
+# Windows (MSYS/Git Bash) 的 chmod 不会改 Unix 权限位，直接 tar 会把 Mach-O 打成 0644，
+# 解压到 Mac 后没有执行权限。优先用 Python tarfile 显式写入目录/可执行文件权限。
 archive_tar="$app_root/build/$bundle_name.tar.gz"
-tar -czf "$archive_tar" -C "$app_root/build" "$bundle_name"
+packed=0
+for py in python3 python python.exe; do
+  if ! command -v "$py" >/dev/null 2>&1; then continue; fi
+  if "$py" - "$final_bundle" "$bundle_name" "$archive_tar" <<'PY'
+import os, sys, tarfile
+root, base_name, out = sys.argv[1], sys.argv[2], sys.argv[3]
+mac_dir = base_name + "/Connect Hub.app/Contents/MacOS"
+with tarfile.open(out, "w:gz") as tf:
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        filenames.sort()
+        entries.append((dirpath, True))
+        for name in filenames:
+            entries.append((os.path.join(dirpath, name), False))
+    for full, is_dir in entries:
+        rel = os.path.relpath(full, os.path.dirname(root)).replace(os.sep, "/")
+        info = tf.gettarinfo(full, arcname=rel)
+        info.uid, info.gid, info.uname, info.gname = 0, 0, "", ""
+        if is_dir:
+            info.mode = 0o755
+        elif rel == mac_dir + "/connect-hub" or rel.startswith(mac_dir + "/core/"):
+            info.mode = 0o755
+        else:
+            info.mode = 0o644
+        if is_dir:
+            tf.addfile(info)
+        else:
+            with open(full, "rb") as fh:
+                tf.addfile(info, fh)
+PY
+  then
+    packed=1
+    break
+  fi
+done
+if [[ "$packed" != 1 ]]; then
+  tar -czf "$archive_tar" -C "$app_root/build" "$bundle_name"
+fi
 
 # 如果处于 macOS 环境且存在 hdiutil 命令，生成包含 Applications 快捷方式的标准 DMG 安装镜像
 if command -v hdiutil >/dev/null 2>&1; then
